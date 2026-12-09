@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Medir panel</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #ffffff);
+    --texto: var(--tg-theme-text-color, #1f2937);
+    --suave: var(--tg-theme-hint-color, #6b7280);
+    --acento: var(--tg-theme-button-color, #16a34a);
+    --acento-texto: var(--tg-theme-button-text-color, #ffffff);
+    --tarjeta: var(--tg-theme-secondary-bg-color, #f3f4f6);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--texto); }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p { margin: 0 0 12px; color: var(--suave); font-size: 14px; line-height: 1.4; }
+  .datos { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
+  .dato { background: var(--tarjeta); border-radius: 14px; padding: 14px; text-align: center; }
+  .dato small { display: block; color: var(--suave); font-size: 12px; margin-bottom: 4px; }
+  .dato b { font-size: 30px; font-variant-numeric: tabular-nums; }
+  .dato span { display: block; font-size: 13px; margin-top: 2px; }
+  .nivel { position: relative; width: 180px; height: 180px; margin: 6px auto 12px; border-radius: 50%; background: var(--tarjeta); border: 2px solid var(--suave); }
+  .nivel::before, .nivel::after { content: ""; position: absolute; background: var(--suave); opacity: .4; }
+  .nivel::before { left: 50%; top: 8px; bottom: 8px; width: 1px; }
+  .nivel::after { top: 50%; left: 8px; right: 8px; height: 1px; }
+  .burbuja { position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%; background: var(--acento); left: 50%; top: 50%; transition: left .1s, top .1s; }
+  .estado { font-size: 13px; text-align: center; color: var(--suave); min-height: 18px; }
+  .aviso { color: #b45309; }
+  button { width: 100%; border: 0; border-radius: 12px; padding: 14px; font-size: 16px; font-weight: 600; background: var(--acento); color: var(--acento-texto); margin-top: 10px; }
+  button.secundario { background: var(--tarjeta); color: var(--texto); }
+</style>
+</head>
+<body>
+  <h1>📐 Inclinación y orientación del panel</h1>
+  <p>Apoya el celular <b>sobre el techo o el panel</b>, con la pantalla hacia arriba, y espera a que los valores se estabilicen. Aléjalo de estructuras metálicas grandes para que la brújula no se desvíe.</p>
+
+  <div class="nivel"><div class="burbuja" id="burbuja"></div></div>
+
+  <div class="datos">
+    <div class="dato"><small>Inclinación</small><b id="incl">—</b><span>grados</span></div>
+    <div class="dato"><small>Orientación</small><b id="azim">—</b><span id="rumbo">—</span></div>
+  </div>
+  <div class="estado" id="estado">Iniciando sensores…</div>
+
+  <button id="permiso" style="display:none">Activar sensores</button>
+  <button id="capturar" disabled>Usar estos valores</button>
+  <button id="cerrar" class="secundario">Cancelar</button>
+
+<script>
+(function () {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) { tg.ready(); tg.expand(); }
+
+  const rad = (g) => g * Math.PI / 180;
+  const grados = (r) => r * 180 / Math.PI;
+  const RUMBOS = ['Norte', 'Noreste', 'Este', 'Sureste', 'Sur', 'Suroeste', 'Oeste', 'Noroeste'];
+  const muestras = [];   // normales recientes del panel (vector Este, Norte, Arriba)
+  let absoluta = false;
+  let ultimaLectura = 0;
+
+  /**
+   * Normal de la pantalla (= normal del panel) en el marco Este-Norte-Arriba a partir de
+   * alpha, beta, gamma (convención W3C, en grados). Es la tercera columna de Rz(α)·Rx(β)·Ry(γ).
+   * Así la inclinación y la orientación no dependen de cómo se gire el celular sobre el panel.
+   */
+  function normal(alpha, beta, gamma) {
+    const cA = Math.cos(rad(alpha)), sA = Math.sin(rad(alpha));
+    const cB = Math.cos(rad(beta)), sB = Math.sin(rad(beta));
+    const cG = Math.cos(rad(gamma)), sG = Math.sin(rad(gamma));
+    return [cG * sA * sB + cA * sG, sA * sG - cA * cG * sB, cB * cG];
+  }
+
+  function promedio() {
+    const n = muestras.length;
+    if (!n) return null;
+    const s = muestras.reduce((t, v) => [t[0] + v[0], t[1] + v[1], t[2] + v[2]], [0, 0, 0]);
+    const largo = Math.hypot(s[0], s[1], s[2]) || 1;
+    const v = [s[0] / largo, s[1] / largo, s[2] / largo];
+    const inclinacion = grados(Math.acos(Math.max(-1, Math.min(1, v[2]))));
+    // Hacia dónde mira el panel: componente horizontal de su normal (0 = Norte, 90 = Este, 180 = Sur)
+    let azimut = (grados(Math.atan2(v[0], v[1])) + 360) % 360;
+    return { inclinacion, azimut, plano: Math.hypot(v[0], v[1]) < 0.02, v };
+  }
+
+  function lectura(alpha, beta, gamma, esAbsoluta) {
+    if (beta == null || gamma == null) return;
+    absoluta = !!esAbsoluta && alpha != null;
+    muestras.push(normal(alpha || 0, beta, gamma));
+    if (muestras.length > 30) muestras.shift();
+    ultimaLectura = Date.now();
+    pintar();
+  }
+
+  function pintar() {
+    const p = promedio();
+    if (!p) return;
+    document.getElementById('incl').textContent = p.inclinacion.toFixed(1).replace('.', ',') + '°';
+    const burbuja = document.getElementById('burbuja');
+    burbuja.style.left = (50 - p.v[0] * 150) + '%';
+    burbuja.style.top = (50 + p.v[1] * 150) + '%';
+    const estado = document.getElementById('estado');
+    if (!absoluta) {
+      document.getElementById('azim').textContent = '—';
+      document.getElementById('rumbo').textContent = 'sin brújula';
+      estado.innerHTML = '<span class="aviso">Este teléfono no da la brújula: solo se envía la inclinación.</span>';
+    } else if (p.plano) {
+      document.getElementById('azim').textContent = '—';
+      document.getElementById('rumbo').textContent = 'plano';
+      estado.textContent = 'Superficie horizontal: la orientación no aplica.';
+    } else {
+      document.getElementById('azim').textContent = Math.round(p.azimut) + '°';
+      document.getElementById('rumbo').textContent = RUMBOS[Math.round(p.azimut / 45) % 8];
+      estado.textContent = muestras.length < 30 ? 'Estabilizando…' : 'Listo para capturar';
+    }
+    document.getElementById('capturar').disabled = muestras.length < 10;
+  }
+
+  // 1) API de Telegram (Bot API 8.0): orientación absoluta en Android e iOS
+  function iniciarTelegram() {
+    if (!tg || !tg.isVersionAtLeast || !tg.isVersionAtLeast('8.0') || !tg.DeviceOrientation) return false;
+    tg.onEvent('deviceOrientationChanged', function () {
+      const d = tg.DeviceOrientation;
+      lectura(d.alpha != null ? grados(d.alpha) : null, grados(d.beta), grados(d.gamma), d.absolute);
+    });
+    tg.onEvent('deviceOrientationFailed', function () { iniciarNavegador(); });
+    tg.DeviceOrientation.start({ refresh_rate: 100, need_absolute: true });
+    return true;
+  }
+
+  // 2) Eventos del navegador: absoluta en Android; en iOS con la brújula de webkit
+  function iniciarNavegador() {
+    const escuchar = function () {
+      if ('ondeviceorientationabsolute' in window) {
+        window.addEventListener('deviceorientationabsolute', function (e) { lectura(e.alpha, e.beta, e.gamma, true); });
+      } else {
+        window.addEventListener('deviceorientation', function (e) {
+          if (typeof e.webkitCompassHeading === 'number') lectura(360 - e.webkitCompassHeading, e.beta, e.gamma, true);
+          else lectura(e.alpha, e.beta, e.gamma, e.absolute);
+        });
+      }
+    };
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      const boton = document.getElementById('permiso');
+      boton.style.display = 'block';
+      document.getElementById('estado').textContent = 'Toca "Activar sensores" para dar permiso.';
+      boton.onclick = function () {
+        DeviceOrientationEvent.requestPermission().then(function (r) {
+          if (r === 'granted') { boton.style.display = 'none'; escuchar(); }
+          else document.getElementById('estado').innerHTML = '<span class="aviso">Sin permiso para los sensores.</span>';
+        });
+      };
+    } else {
+      escuchar();
+    }
+  }
+
+  if (!iniciarTelegram()) iniciarNavegador();
+  setTimeout(function () {
+    if (!ultimaLectura) {
+      document.getElementById('estado').innerHTML =
+        '<span class="aviso">No llegan datos de los sensores. Ábrelo desde la app de Telegram en el celular.</span>';
+    }
+  }, 4000);
+
+  document.getElementById('capturar').onclick = function () {
+    const p = promedio();
+    if (!p) return;
+    const datos = {
+      tipo: 'sensores',
+      inclinacion: Math.round(p.inclinacion * 10) / 10,
+      orientacion: absoluta && !p.plano ? Math.round(p.azimut) : null,
+      absoluta: absoluta,
+    };
+    if (tg && tg.sendData) tg.sendData(JSON.stringify(datos));  // cierra la Mini App y llega al bot
+  };
+  document.getElementById('cerrar').onclick = function () { if (tg) tg.close(); };
+})();
+</script>
+</body>
+</html>
